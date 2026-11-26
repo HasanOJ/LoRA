@@ -38,8 +38,7 @@ class MatLoRA(nn.Module):
         return self.current_rank
     
     def set_rank(self, rank):
-        self.current_rank = max(0, min(rank, self.get_dimension())) + 1 # ensure rank in [1, maximum_rank]
+        self.current_rank = max(1, min(rank, self.get_dimension())) # ensure rank in [1, maximum_rank]
 
     def forward(self, inputs):
-        
-        return inputs[:,:self.get_rank()] * math.sqrt(self.get_dimension()/(self.get_rank())) 
+        return inputs[:,:self.get_rank()] * math.sqrt(self.get_dimension()/(self.get_rank()))

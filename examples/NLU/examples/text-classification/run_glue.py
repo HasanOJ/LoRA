@@ -226,7 +226,7 @@ class ModelArguments:
     )
 
     # Matryoshka-style nested training controls
-    nested_ranks: Optional[Union[List[int], int]] = field(
+    nested_ranks: Optional[int] = field(
         default=None,
         metadata={
             "help": (
@@ -557,92 +557,108 @@ def main():
     else:
         data_collator = None
 
-    # class callback_step(transformers.TrainerCallback):
+    class callback_step(transformers.TrainerCallback):
 
-    #     def on_step_begin(self, args, state, control, model, **kwargs):
+        def on_step_begin(self, args, state, control, model, **kwargs):
 
-    #         maximum_rank = model.get_dimension()
+            maximum_rank = model.get_dimension()
 
-    #         # current_rank = model.get_rank()
+            # current_rank = model.get_rank()
 
-    #         # randomly select a rank
-    #         new_rank = torch.randint(0,maximum_rank,(1,)).item()
-    #         model.set_rank(new_rank)
+            # randomly select a rank
+            new_rank = torch.randint(0,maximum_rank,(1,)).item() + 1 # in [1, maximum_rank]
+            model.set_rank(new_rank)
 
     # MatryoshkaTrainer: subclass with internal _build_nested_ranks and custom compute_loss
     class MatryoshkaTrainer(Trainer):
         @staticmethod
         def _build_nested_ranks(max_rank: int, nested_ranks: int) -> List[int]:
-            if nested_ranks == -1:
+            if nested_ranks == 0:
                 # Full chain down to 1, assuming max_rank is a power of 2
                 levels = int(math.log2(max_rank)) + 1
-                return [max_rank // (2 ** i) for i in range(levels)]
+                return [max_rank // (2 ** i) for i in reversed(range(levels))]
             else:
                 # Fixed number of nested levels
-                return [max_rank // (2 ** i) for i in range(nested_ranks)]
+                return [max_rank // (2 ** i) for i in reversed(range(nested_ranks))]
 
-        def __init__(self, *args, nested_ranks: Optional[Union[List[int], int]] = None, rel_importance: Optional[List[float]] = None, **kwargs):
-            super().__init__(*args, **kwargs)
-            try:
-                max_rank = int(self.model.get_dimension())
-            except Exception as e:
-                raise ValueError("Model must implement get_dimension() for Matryoshka training.") from e
-
-            # Build explicit ranks list from arg
+        def __init__(
+            self,
+            *args,
+            max_rank: int,  # Pass max_rank directly instead of extracting from model
+            nested_ranks: Optional[Union[int, List[int]]] = None,
+            relative_importance: Optional[List[float]] = None,
+            **kwargs
+        ):
+            # Build explicit ranks list BEFORE calling super()
             if nested_ranks is None:
-                nested_ranks = [max_rank]
+                self.nested_ranks = [max_rank]
             elif isinstance(nested_ranks, int):
-                nested_ranks = MatryoshkaTrainer._build_nested_ranks(max_rank, nested_ranks)
+                self.nested_ranks = MatryoshkaTrainer._build_nested_ranks(max_rank, nested_ranks)
             else:
-                nested_ranks = nested_ranks
+                self.nested_ranks = nested_ranks
 
-            # Prepare weights (normalized later per-dtype)
-            self.rel_importance = rel_importance
+            self.relative_importance = relative_importance
+            
+            # Now initialize parent class
+            super().__init__(*args, **kwargs)
 
         def compute_loss(self, model, inputs, return_outputs=False):
             # Default behavior for eval/predict
-            if not model.training or self.ranks_list is None:
+            if self.nested_ranks is None or not model.training:
                 return super().compute_loss(model, inputs, return_outputs)
 
             losses = []
-
-            # Remaining forwards
-            for r in self.ranks_list[1:]:
-                model.set_rank(int(r))
+            # self.optimizer.zero_grad(set_to_none=True)
+            # Iterate over all ranks
+            for r in self.nested_ranks:
+                model.set_rank(r)
                 output = model(**inputs)
                 loss = output["loss"] if isinstance(output, dict) else output.loss
                 losses.append(loss)
+                
+                # Optional: Clear cache to manage memory
+                # if torch.cuda.is_available():
+                #     torch.cuda.empty_cache()
 
             losses = torch.stack(losses)
-            if self.rel_importance is not None:
-                if len(self.rel_importance) != len(losses):
-                    raise ValueError("Expected len(rel_importance) == {}, got {}".format(len(losses), len(self.rel_importance)))
-                loss = (losses * torch.tensor(self.rel_importance, device=losses.device)).sum() / sum(self.rel_importance)
+            # print(f"Ranks: {self.nested_ranks}, Losses: {losses.tolist()}")
+            if self.relative_importance is not None:
+                if len(self.relative_importance) != len(losses):
+                    raise ValueError("Expected len(relative_importance) == {}, got {}".format(len(losses), len(self.relative_importance)))
+                loss = (losses * torch.tensor(self.relative_importance, device=losses.device)).sum() / sum(self.relative_importance)
             else:
                 loss = losses.mean()
 
             if return_outputs:
                 return loss, output # last output
             return loss
-
-    # Initialize Trainer (use MatryoshkaTrainer when nested_ranks is provided)
-    trainer_cls = MatryoshkaTrainer if model_args.nested_ranks is not None else Trainer
-    trainer = trainer_cls(
-        model=model,
-        args=training_args,
-        train_dataset=train_dataset if training_args.do_train else None,
-        eval_dataset=eval_dataset if training_args.do_eval else None,
-        compute_metrics=compute_metrics,
-        tokenizer=tokenizer,
-        data_collator=data_collator,
-        # Pass args only used by MatryoshkaTrainer; Trainer will ignore extras via kwargs error, so gate by cls
-        **({
-            'nested_ranks': model_args.nested_ranks,
-            'rel_importance': model_args.relative_importance,
-        } if trainer_cls is MatryoshkaTrainer else {})
-    )
-
-    # trainer.add_callback(callback_step)
+    
+    # Initialize our Trainer
+    if model_args.nested_ranks is not None:
+        trainer = MatryoshkaTrainer(
+            model=model,
+            args=training_args,
+            train_dataset=train_dataset if training_args.do_train else None,
+            eval_dataset=eval_dataset if training_args.do_eval else None,
+            compute_metrics=compute_metrics,
+            tokenizer=tokenizer,
+            data_collator=data_collator,
+            max_rank=model_args.lora_r,  # Pass max_rank directly
+            nested_ranks=model_args.nested_ranks,
+            relative_importance=model_args.relative_importance,
+        )
+    else:
+        trainer = Trainer(
+            model=model,
+            args=training_args,
+            train_dataset=train_dataset if training_args.do_train else None,
+            eval_dataset=eval_dataset if training_args.do_eval else None,
+            compute_metrics=compute_metrics,
+            tokenizer=tokenizer,
+            data_collator=data_collator,
+        )
+        trainer.add_callback(callback_step)
+        
 
     # Training
     if training_args.do_train:
@@ -680,7 +696,7 @@ def main():
             eval_datasets.append(datasets["validation_mismatched"])
 
         for eval_dataset, task in zip(eval_datasets, tasks):
-            for rank in range(0,model_args.lora_r):
+            for rank in range(1,model_args.lora_r+1):
                 print(f'--> eval rank={rank}')
                 trainer.model.set_rank(rank=rank) # set the test rank
                 metrics = trainer.evaluate(eval_dataset=eval_dataset)
@@ -704,7 +720,7 @@ def main():
         for test_dataset, task in zip(test_datasets, tasks):
             test_dataset.remove_columns_("label")
             # Removing the `label` columns because it contains -1 and Trainer won't like that.
-            for rank in range(0,model_args.lora_r):
+            for rank in range(1,model_args.lora_r+1):
                 print(f'--> test rank={rank}')
                 predictions = trainer.predict(test_dataset=test_dataset).predictions
                 predictions = np.squeeze(predictions) if is_regression else np.argmax(predictions, axis=1)

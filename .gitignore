@@ -10,6 +10,18 @@ pretrained_checkpoints
 .*
 *~*
 
+# My files 
+*.pdf
+cola/
+mnli/
+mrpc/
+qnli/
+qqp/
+rte/
+sst2/
+stsb/
+wnli/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
